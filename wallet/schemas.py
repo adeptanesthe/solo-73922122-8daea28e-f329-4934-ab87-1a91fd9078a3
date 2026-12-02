@@ -175,6 +175,33 @@ class ConfirmRequest(BaseModel):
         return _clean(value)
 
 
+class UtxoCostRequest(BaseModel):
+    """Manual acquisition cost for a source UTXO, in integer cents.
+
+    Only *source* (synthetic) UTXOs accept a manual cost; the book cost of a
+    change UTXO is derived from the withdrawal that created it.  A spent UTXO
+    can still be priced.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "summary": "Book cost of 12 345 cents for UTXO 1",
+                    "value": {"cost_cents": 12_345},
+                },
+                {
+                    "summary": "Zero cost is allowed",
+                    "value": {"cost_cents": 0},
+                },
+            ]
+        },
+    )
+
+    cost_cents: NonNegativeSats
+
+
 # ---------------------------------------------------------------------------
 # Responses
 # ---------------------------------------------------------------------------
@@ -243,6 +270,64 @@ class ConfirmationOut(BaseModel):
 class ConfirmResult(BaseModel):
     withdrawal: WithdrawalOut
     confirmation: ConfirmationOut
+
+
+class UtxoCostOut(BaseModel):
+    utxo_id: int
+    txid: str
+    vout: int
+    amount_sats: int
+    #: synthetic = manually priced source coin; change = derived book cost
+    origin: str  # synthetic | change
+    cost_cents: int | None = None
+    #: manual (utxo_costs row) | derived (allocated by a withdrawal)
+    cost_source: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class UtxoCostResult(BaseModel):
+    cost: UtxoCostOut
+    #: True when an identical value was re-reported and the stored row was kept
+    replayed: bool
+
+
+class WithdrawalCostInputOut(BaseModel):
+    utxo_id: int
+    txid: str
+    vout: int
+    amount_sats: int
+    role: str  # base | topup
+    origin: str  # synthetic | change
+    cost_cents: int | None = None
+    cost_source: str | None = None  # manual | derived
+
+
+class WithdrawalCostOutputOut(BaseModel):
+    kind: str  # payment | change
+    utxo_id: int | None = None  # None for the payment output (not our UTXO)
+    amount_sats: int
+    cost_cents: int | None = None
+
+
+class WithdrawalCostOut(BaseModel):
+    withdrawal_id: str
+    root_id: str
+    version: int
+    confirm_txid: str
+    status: str  # complete | incomplete
+    total_input_sats: int
+    total_input_cost_cents: int | None
+    payment_amount_sats: int
+    #: spend = payment + fee; carries every unallocated cent, fee included
+    spend_cost_cents: int | None
+    fee_sats: int
+    change_sats: int
+    change_cost_cents: int | None
+    inputs: list[WithdrawalCostInputOut]
+    outputs: list[WithdrawalCostOutputOut]
+    #: source-coin ids still missing a manual cost (root synthetic UTXOs only)
+    missing_source_utxo_ids: list[int]
 
 
 class RootOut(BaseModel):

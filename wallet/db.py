@@ -85,6 +85,23 @@ CREATE TABLE IF NOT EXISTS change_outputs (
     UNIQUE (withdrawal_id)
 );
 
+-- Manual acquisition cost (book value) of *source* UTXOs, in integer cents.
+-- Change UTXOs never get a row here: their cost is derived from the withdrawal
+-- that created them.  The table is additive, so an older SQLite volume opens
+-- unchanged and picks this table up on the next startup.
+CREATE TABLE IF NOT EXISTS utxo_costs (
+    utxo_id     INTEGER PRIMARY KEY REFERENCES utxos(id),
+    cost_cents  INTEGER NOT NULL CHECK (cost_cents >= 0),
+    source      TEXT    NOT NULL DEFAULT 'manual',
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+-- Lineage lookups ("which withdrawal created this change UTXO?") go through
+-- change_outputs.utxo_id; index it so cost resolution never scans withdrawals.
+CREATE INDEX IF NOT EXISTS idx_change_outputs_utxo
+    ON change_outputs (utxo_id);
+
 -- Append-only operation journal.  ``seq`` is the arrival/ledger order; the
 -- status of every UTXO can be explained by replaying it from the start.
 CREATE TABLE IF NOT EXISTS ledger (

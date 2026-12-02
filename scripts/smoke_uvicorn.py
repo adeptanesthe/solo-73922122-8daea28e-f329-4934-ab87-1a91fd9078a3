@@ -149,7 +149,66 @@ def main() -> None:
         assert ops == ["utxo_created", "utxo_created", "withdrawal_created",
                        "withdrawal_bumped", "withdrawal_confirmed",
                        "withdrawal_created", "withdrawal_confirmed"], ops
-        print("live: ledger order is", ops)
+        print("live: ledger order is", ops)        # ------------------------------------------------------------------
+        # 6. Book cost: spend the change first, backfill costs afterwards.
+        # ------------------------------------------------------------------
+        # The change UTXO of the first confirmed withdrawal (2 000 sats) gets
+        # spent in a fresh withdrawal, paired with a newly registered source
+        # coin (u2 was already consumed by the reuse withdrawal above).
+        first_change = first["confirmation"]["change_utxo"]["utxo_id"]
+        u3 = call(base, "POST", "/api/utxos", {
+            "txid": "ab" * 32, "vout": 0, "amount_sats": 5_000,
+            "address": "bcrt1qwallet"}, expect=201)
+        w3 = call(base, "POST", "/api/withdrawals", {
+            "to_address": "bcrt1qrecipient3", "to_amount_sats": 6_000,
+            "fee_sats": 500, "input_utxo_ids": [first_change, u3["id"]],
+            "change_address": "bcrt1qchange"}, expect=201)
+        assert w3["change_sats"] == 500
+        c3 = call(base, "POST", f"/api/withdrawals/{w3['id']}/confirm",
+                  {"txid": "ff" * 32})
+        assert c3["confirmation"]["spent_utxo_ids"] == sorted(
+            [first_change, u3["id"]])
+        print("live: change UTXO spent before any cost was entered")
+
+        # Before backfill both old orders are incomplete and report only the
+        # missing *source* coin ids (change ancestry is expanded).
+        va = call(base, "GET", f"/api/withdrawals/by-txid/{'cc' * 32}/cost")
+        assert va["status"] == "incomplete"
+        assert va["missing_source_utxo_ids"] == [u1["id"]]
+        vb = call(base, "GET", f"/api/withdrawals/by-txid/{'ff' * 32}/cost")
+        assert vb["status"] == "incomplete"
+        assert vb["missing_source_utxo_ids"] == sorted([u1["id"], u3["id"]])
+
+        # Manual entry rules: 201 first time, 200 identical replay, 409 on a
+        # conflicting value, 400 on a change UTXO.
+        e1 = call(base, "PUT", f"/api/utxos/{u1['id']}/cost",
+                  {"cost_cents": 1000}, expect=201)
+        assert e1["replayed"] is False and e1["cost"]["cost_cents"] == 1000
+        e1r = call(base, "PUT", f"/api/utxos/{u1['id']}/cost",
+                   {"cost_cents": 1000}, expect=200)
+        # The stored cost row is replayed exactly; only the replayed flag differs.
+        assert e1r["replayed"] is True and e1r["cost"] == e1["cost"]
+        conflict = call(base, "PUT", f"/api/utxos/{u1['id']}/cost",
+                        {"cost_cents": 999}, expect=409)
+        assert conflict["error"]["code"] == "cost_already_set"
+        derived = call(base, "PUT", f"/api/utxos/{first_change}/cost",
+                       {"cost_cents": 1}, expect=400)
+        assert derived["error"]["code"] == "change_utxo_cost_derived"
+        call(base, "PUT", f"/api/utxos/{u3['id']}/cost",
+             {"cost_cents": 300}, expect=201)
+
+        # After backfill the old orders are queryable directly; floor
+        # allocation, fee included in the spend, change cost carried forward.
+        va = call(base, "GET", f"/api/withdrawals/by-txid/{'cc' * 32}/cost")
+        assert va["status"] == "complete"
+        assert va["change_cost_cents"] == 200       # floor(1000*2000/10000)
+        assert va["spend_cost_cents"] == 800
+        vb = call(base, "GET", f"/api/withdrawals/by-txid/{'ff' * 32}/cost")
+        assert vb["status"] == "complete"
+        assert vb["total_input_cost_cents"] == 500  # 200 carried + 300 source
+        assert vb["change_cost_cents"] == 35        # floor(500*500/9000)
+        assert vb["spend_cost_cents"] == 465
+        print("live: backfilled costs resolve old orders; change=35 spend=465")
 
         docs = urllib.request.urlopen(base + "/docs", timeout=5)
         assert docs.status == 200

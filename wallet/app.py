@@ -5,7 +5,7 @@ import sqlite3
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -17,9 +17,12 @@ from .schemas import (
     ConfirmResult,
     ErrorResponse,
     RootOut,
+    UtxoCostRequest,
+    UtxoCostResult,
     UtxoCreate,
     UtxoOut,
     WithdrawalBump,
+    WithdrawalCostOut,
     WithdrawalCreate,
     WithdrawalOut,
 )
@@ -98,6 +101,78 @@ v2 状态变为 superseded，且之后无法再结算。随后即可用输入 2 
 ### 5. 再次上报同一版本
 
 同一 `POST /api/withdrawals/{v1_id}/confirm` 重放会返回完全相同的原始结果。
+
+## 账面成本（取得成本，单位：非负整数分）
+
+* 只有人工录入的**源币（synthetic）UTXO** 能补成本；找零 UTXO 的成本由系统沿血缘派生，
+  手工录入会被 400 `change_utxo_cost_derived` 拒绝。**已花掉的源币也能补。**
+* `PUT /api/utxos/{id}/cost`：同值重报返回原结果（`replayed=true`，HTTP 200）；
+  改值重报 409 `cost_already_set`；首次录入 201。
+* `GET /api/withdrawals/by-txid/{确认txid}/cost`：**只计实际确认版所花的输入**。
+  找零成本 = `floor(输入总成本 × 找零聪数 ÷ 输入总聪数)`，余下全部计入支出（含矿工费）。
+  找零再花时自动沿用上笔分得的成本。缺资料时 `status=incomplete`，
+  `missing_source_utxo_ids` 只列缺项的**源币号**（找零会回溯到祖先源币），提币照常结算；
+  补齐后重查旧单即为 `complete`，无需扫描任何无关提币。
+
+### 6. 完整走查：先花找零，再补成本
+
+录入两枚源币（返回 id 假设为 `1`、`2`）：
+
+```http
+POST /api/utxos  {"txid": "aa...aa", "vout": 0, "amount_sats": 10000, "address": "bcrt1qwallet"}
+POST /api/utxos  {"txid": "bb...bb", "vout": 1, "amount_sats": 5000,  "address": "bcrt1qwallet"}
+```
+
+单据 A：花源币 1（10 000 聪），收款 7 000、费 1 000、找零 2 000，确认 txid `cc...cc`，
+找零 UTXO id 为 `3`：
+
+```http
+POST /api/withdrawals
+{"to_address": "bcrt1qrecipient", "to_amount_sats": 7000, "fee_sats": 1000,
+ "input_utxo_ids": [1], "change_address": "bcrt1qchange"}
+POST /api/withdrawals/{A_id}/confirm  {"txid": "cccc...cccc"}
+```
+
+**先把找零花掉**——单据 B：花找零 3（2 000 聪）+ 源币 2（5 000 聪），
+输入共 7 000 聪，收款 6 000、费 500、找零 500，确认 txid `dd...dd`，找零 UTXO id 为 `4`：
+
+```http
+POST /api/withdrawals
+{"to_address": "bcrt1qrecipient2", "to_amount_sats": 6000, "fee_sats": 500,
+ "input_utxo_ids": [3, 2], "change_address": "bcrt1qchange"}
+POST /api/withdrawals/{B_id}/confirm  {"txid": "dddd...dddd"}
+```
+
+补成本**之前**查两单，都是 incomplete，且只报缺项的源币号
+（单据 B 里的找零 3 被回溯到它的祖先源币 1，而不是报找零号）：
+
+```http
+GET /api/withdrawals/by-txid/{cccc...cccc}/cost
+# -> "status": "incomplete", "missing_source_utxo_ids": [1]
+GET /api/withdrawals/by-txid/{dddd...dddd}/cost
+# -> "status": "incomplete", "missing_source_utxo_ids": [1, 2]
+```
+
+补录源币成本（源币 1 已花，照样能补）：
+
+```http
+PUT /api/utxos/1/cost  {"cost_cents": 1000}   # 201
+PUT /api/utxos/2/cost  {"cost_cents": 300}    # 201
+PUT /api/utxos/1/cost  {"cost_cents": 1000}   # 200, replayed=true，返回原结果
+PUT /api/utxos/1/cost  {"cost_cents": 999}    # 409 cost_already_set
+PUT /api/utxos/3/cost  {"cost_cents": 1}      # 400 change_utxo_cost_derived（找零不可手填）
+```
+
+补齐后**直接重查旧单**即为 complete：
+
+```http
+GET /api/withdrawals/by-txid/{cccc...cccc}/cost
+# 单据 A：输入总成本 1000 分；找零 2000/10000 聪 -> floor(1000×2000/10000)=200 分；
+#         支出（含费）= 1000-200 = 800 分
+GET /api/withdrawals/by-txid/{dddd...dddd}/cost
+# 单据 B：找零 3 沿用上笔分得的 200 分，源币 2 为 300 分，输入总成本 500 分；
+#         找零 500/7000 聪 -> floor(500×500/7000)=35 分；支出（含费）= 500-35 = 465 分
+```
 """
 
 
@@ -113,7 +188,7 @@ def create_app(db_path: str | os.PathLike[str] | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Offline UTXO Wallet — Fee-Bump Withdrawals",
-        version="1.0.0",
+        version="1.1.0",
         description=DESCRIPTION,
         lifespan=lifespan,
     )
@@ -201,6 +276,21 @@ def create_app(db_path: str | os.PathLike[str] | None = None) -> FastAPI:
     def get_utxo(utxo_id: int) -> UtxoOut:
         return service.get_utxo(utxo_id)
 
+    @app.put(
+        "/api/utxos/{utxo_id}/cost",
+        response_model=UtxoCostResult,
+        tags=["costs"],
+        summary="给人工录入的源币 UTXO 补取得成本（整数分；已花的也能补）",
+        responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse},
+                   409: {"model": ErrorResponse}, 422: {"model": ErrorResponse}},
+    )
+    def set_utxo_cost(utxo_id: int, body: UtxoCostRequest,
+                      response: Response) -> UtxoCostResult:
+        result = service.set_utxo_cost(utxo_id, body.cost_cents)
+        # First entry is 201; an identical re-report replays with 200.
+        response.status_code = 200 if result.replayed else 201
+        return result
+
     # ------------------------------------------------------------------
     # withdrawals
     # ------------------------------------------------------------------
@@ -261,7 +351,7 @@ def create_app(db_path: str | os.PathLike[str] | None = None) -> FastAPI:
         return service.confirm_withdrawal(withdrawal_id, body)
 
     # ------------------------------------------------------------------
-    # roots / ledger
+    # roots / ledger / costs
     # ------------------------------------------------------------------
     @app.get(
         "/api/roots/{root_id}",
@@ -272,6 +362,16 @@ def create_app(db_path: str | os.PathLike[str] | None = None) -> FastAPI:
     )
     def get_root(root_id: str) -> RootOut:
         return service.get_root(root_id)
+
+    @app.get(
+        "/api/withdrawals/by-txid/{txid}/cost",
+        response_model=WithdrawalCostOut,
+        tags=["costs"],
+        summary="按确认 txid 查这笔支出与找零各占多少账面成本（整数分）",
+        responses={404: {"model": ErrorResponse}},
+    )
+    def get_withdrawal_cost_by_txid(txid: str) -> WithdrawalCostOut:
+        return service.withdrawal_cost_by_txid(txid)
 
     @app.get(
         "/api/ledger",

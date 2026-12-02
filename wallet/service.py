@@ -14,9 +14,14 @@ from .schemas import (
     ConfirmRequest,
     ConfirmResult,
     RootOut,
+    UtxoCostOut,
+    UtxoCostResult,
     UtxoCreate,
     UtxoOut,
     WithdrawalBump,
+    WithdrawalCostInputOut,
+    WithdrawalCostOut,
+    WithdrawalCostOutputOut,
     WithdrawalCreate,
     WithdrawalInputOut,
     WithdrawalOut,
@@ -733,6 +738,297 @@ class WalletService:
         ).fetchone():
             vout += 1
         return vout
+
+    # ------------------------------------------------------------------
+    # acquisition cost (book value, integer cents)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _is_change(conn: sqlite3.Connection, utxo_id: int) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM change_outputs WHERE utxo_id = ? LIMIT 1", (utxo_id,)
+        ).fetchone() is not None
+
+    @staticmethod
+    def _change_parent(conn: sqlite3.Connection, utxo_id: int) -> sqlite3.Row | None:
+        """The confirmed withdrawal that created this change UTXO."""
+        return conn.execute(
+            """
+            SELECT w.*
+              FROM change_outputs co
+              JOIN withdrawals w ON w.id = co.withdrawal_id
+             WHERE co.utxo_id = ?
+            """,
+            (utxo_id,),
+        ).fetchone()
+
+    def set_utxo_cost(self, utxo_id: int, cost_cents: int) -> UtxoCostResult:
+        """Record (or idempotently re-report) a source coin's acquisition cost.
+
+        Only synthetic source UTXOs may be priced manually: change UTXOs carry
+        a cost derived from the withdrawal that created them.  Spent coins can
+        still be priced.  Re-reporting the same value returns the stored row;
+        a different value is rejected so bookkeeping stays append-only.
+        """
+        with self.store.tx() as conn:
+            row = self._fetch_utxo(conn, utxo_id)
+            if self._is_change(conn, utxo_id):
+                change = self._change_parent(conn, utxo_id)
+                raise ApiError(
+                    400,
+                    "change_utxo_cost_derived",
+                    f"UTXO {utxo_id} is the change output of withdrawal "
+                    f"{change['id']}; its cost is derived automatically and "
+                    "cannot be entered manually",
+                )
+            now = _now()
+            existing = conn.execute(
+                "SELECT * FROM utxo_costs WHERE utxo_id = ?", (utxo_id,)
+            ).fetchone()
+            if existing is not None:
+                if int(existing["cost_cents"]) != cost_cents:
+                    raise ApiError(
+                        409,
+                        "cost_already_set",
+                        f"UTXO {utxo_id} already has an acquisition cost of "
+                        f"{existing['cost_cents']} cents; re-report the same "
+                        "value to replay it, or correct the source ledger entry",
+                    )
+                return UtxoCostResult(cost=self._cost_out(conn, row, existing),
+                                      replayed=True)
+            cur = conn.execute(
+                "INSERT INTO utxo_costs (utxo_id, cost_cents, source, created_at, "
+                "updated_at) VALUES (?, ?, 'manual', ?, ?)",
+                (utxo_id, cost_cents, now, now),
+            )
+            saved = conn.execute(
+                "SELECT * FROM utxo_costs WHERE utxo_id = ?", (cur.lastrowid,)
+            ).fetchone()
+            self._ledger(
+                conn,
+                "utxo_cost_set",
+                None,
+                None,
+                {
+                    "utxo_id": utxo_id,
+                    "txid": row["txid"],
+                    "vout": row["vout"],
+                    "cost_cents": cost_cents,
+                    "source": "manual",
+                },
+            )
+            return UtxoCostResult(cost=self._cost_out(conn, row, saved),
+                                  replayed=False)
+
+    @staticmethod
+    def _cost_out(conn: sqlite3.Connection, utxo: sqlite3.Row,
+                  cost_row: sqlite3.Row | None = None) -> UtxoCostOut:
+        if cost_row is None:
+            cost_row = conn.execute(
+                "SELECT * FROM utxo_costs WHERE utxo_id = ?", (utxo["id"],)
+            ).fetchone()
+        is_change = conn.execute(
+            "SELECT 1 FROM change_outputs WHERE utxo_id = ? LIMIT 1",
+            (utxo["id"],),
+        ).fetchone() is not None
+        return UtxoCostOut(
+            utxo_id=utxo["id"],
+            txid=utxo["txid"],
+            vout=utxo["vout"],
+            amount_sats=utxo["amount_sats"],
+            origin="change" if is_change else "synthetic",
+            cost_cents=int(cost_row["cost_cents"]) if cost_row else None,
+            cost_source=cost_row["source"] if cost_row else None,
+            created_at=cost_row["created_at"] if cost_row else utxo["created_at"],
+            updated_at=cost_row["updated_at"] if cost_row else utxo["created_at"],
+        )
+
+    def _resolve_utxo_cost(
+        self,
+        conn: sqlite3.Connection,
+        utxo_id: int,
+        resolved: dict[int, int],
+        missing: set[int],
+        visiting: set[int] | None = None,
+    ) -> int | None:
+        """Resolve one UTXO's book cost, walking change ancestry only.
+
+        A synthetic UTXO reads its manual ``utxo_costs`` row.  A change UTXO
+        is priced by the confirmed withdrawal that created it:
+        ``floor(sum(input costs) * change_sats / sum(input sats))``.
+
+        ``resolved`` caches positive findings for the whole request; costs that
+        cannot yet be resolved are reported as the *root source* UTXO ids in
+        ``missing`` (change ids are expanded to their ancestor source coins),
+        so the finance side only ever sees source coins it can actually price.
+        """
+        if utxo_id in resolved:
+            return resolved[utxo_id]
+        if visiting is None:
+            visiting = set()
+        if utxo_id in visiting:
+            # Defensive: change lineage is a DAG in normal operation.
+            raise ApiError(500, "cost_cycle",
+                           f"change ancestry of UTXO {utxo_id} contains a cycle")
+        visiting = visiting | {utxo_id}
+
+        parent = self._change_parent(conn, utxo_id)
+        if parent is None:
+            # Source (synthetic) UTXO: only a manual entry can price it.
+            manual = conn.execute(
+                "SELECT cost_cents FROM utxo_costs WHERE utxo_id = ?", (utxo_id,)
+            ).fetchone()
+            if manual is None:
+                missing.add(utxo_id)
+                return None
+            cost = int(manual["cost_cents"])
+            resolved[utxo_id] = cost
+            return cost
+
+        # Change UTXO: derive the cost from the parent withdrawal's inputs.
+        inputs = conn.execute(
+            """
+            SELECT wi.utxo_id, wi.amount_sats
+              FROM withdrawal_inputs wi
+             WHERE wi.withdrawal_id = ?
+             ORDER BY wi.utxo_id
+            """,
+            (parent["id"],),
+        ).fetchall()
+        total_cost = 0
+        complete = True
+        for inp in inputs:
+            part = self._resolve_utxo_cost(
+                conn, int(inp["utxo_id"]), resolved, missing, visiting
+            )
+            if part is None:
+                complete = False
+            else:
+                total_cost += part
+        if not complete:
+            return None
+        total_sats = sum(int(r["amount_sats"]) for r in inputs)
+        change_sats = int(parent["change_sats"])
+        change_cost = total_cost * change_sats // total_sats
+        resolved[utxo_id] = change_cost
+        return change_cost
+
+    def withdrawal_cost_by_txid(self, txid: str) -> WithdrawalCostOut:
+        """Book-cost breakdown of the withdrawal confirmed under ``txid``.
+
+        Only the inputs actually spent by the confirmed version count.  When
+        source data is missing the withdrawal still settles; the view is then
+        marked ``incomplete`` and lists only the offending *source* UTXO ids.
+        Resolution walks change ancestry, so unrelated withdrawals are never
+        scanned.
+        """
+        with self.store.locked() as conn:
+            w = conn.execute(
+                "SELECT * FROM withdrawals WHERE confirm_txid = ?", (txid,)
+            ).fetchone()
+            if w is None:
+                raise ApiError(
+                    404, "confirmation_txid_not_found",
+                    f"no confirmed withdrawal is registered under txid {txid}",
+                )
+
+            inputs = conn.execute(
+                """
+                SELECT wi.utxo_id, wi.role, wi.amount_sats, u.txid, u.vout
+                  FROM withdrawal_inputs wi
+                  JOIN utxos u ON u.id = wi.utxo_id
+                 WHERE wi.withdrawal_id = ?
+                 ORDER BY wi.utxo_id
+                """,
+                (w["id"],),
+            ).fetchall()
+
+            resolved: dict[int, int] = {}
+            missing: set[int] = set()
+            input_views: list[WithdrawalCostInputOut] = []
+            total_input_cost = 0
+            total_input_sats = 0
+            for inp in inputs:
+                utxo_id = int(inp["utxo_id"])
+                cost = self._resolve_utxo_cost(conn, utxo_id, resolved, missing)
+                is_change = self._change_parent(conn, utxo_id) is not None
+                if cost is not None:
+                    total_input_cost += cost
+                    cost_cents: int | None = cost
+                    cost_source = "derived" if is_change else "manual"
+                else:
+                    cost_cents = None
+                    cost_source = None
+                input_views.append(
+                    WithdrawalCostInputOut(
+                        utxo_id=utxo_id,
+                        txid=inp["txid"],
+                        vout=inp["vout"],
+                        amount_sats=int(inp["amount_sats"]),
+                        role=inp["role"],
+                        origin="change" if is_change else "synthetic",
+                        cost_cents=cost_cents,
+                        cost_source=cost_source,
+                    )
+                )
+                total_input_sats += int(inp["amount_sats"])
+
+            change_sats = int(w["change_sats"])
+            fee_sats = int(w["fee_sats"])
+            payment_sats = int(w["to_amount_sats"])
+            outputs: list[WithdrawalCostOutputOut] = [
+                WithdrawalCostOutputOut(
+                    kind="payment", utxo_id=None,
+                    amount_sats=payment_sats, cost_cents=None,
+                )
+            ]
+            change_view = self._change_utxo(conn, w["id"])
+            change_cost: int | None = None
+            spend_cost: int | None = None
+            if missing:
+                if change_sats > 0:
+                    outputs.append(
+                        WithdrawalCostOutputOut(
+                            kind="change",
+                            utxo_id=change_view["utxo_id"] if change_view else None,
+                            amount_sats=change_sats,
+                            cost_cents=None,
+                        )
+                    )
+            else:
+                # floor allocation; the remainder (fee included) is spend cost
+                change_cost = (
+                    total_input_cost * change_sats // total_input_sats
+                    if change_sats > 0 else 0
+                )
+                spend_cost = total_input_cost - change_cost
+                outputs[0].cost_cents = spend_cost
+                if change_sats > 0:
+                    outputs.append(
+                        WithdrawalCostOutputOut(
+                            kind="change",
+                            utxo_id=change_view["utxo_id"] if change_view else None,
+                            amount_sats=change_sats,
+                            cost_cents=change_cost,
+                        )
+                    )
+
+            return WithdrawalCostOut(
+                withdrawal_id=w["id"],
+                root_id=w["root_id"],
+                version=int(w["version"]),
+                confirm_txid=txid,
+                status="incomplete" if missing else "complete",
+                total_input_sats=total_input_sats,
+                total_input_cost_cents=None if missing else total_input_cost,
+                payment_amount_sats=payment_sats,
+                spend_cost_cents=spend_cost,
+                fee_sats=fee_sats,
+                change_sats=change_sats,
+                change_cost_cents=change_cost,
+                inputs=input_views,
+                outputs=outputs,
+                missing_source_utxo_ids=sorted(missing),
+            )
 
     # ------------------------------------------------------------------
     # reads
